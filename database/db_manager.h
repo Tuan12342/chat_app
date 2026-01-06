@@ -86,6 +86,15 @@ public:
     bool markAllMessagesAsRead(int from_user_id, int to_user_id);  // Mark all messages from sender as read
     vector<int> getUnreadMessageSenders(int user_id);  // Get list of senders with unread messages
     
+    // Poll operations
+    int createGroupPoll(int group_id, int creator_id, const string& question,
+                        const vector<string>& options, int duration_seconds);
+    bool addPollVotes(int poll_id, int user_id, const vector<int>& option_ids, string& error_message);
+    map<string, string> getPollMeta(int poll_id);
+    vector<map<string, string>> getPollResults(int poll_id, bool include_voters = true);
+    bool pollBelongsToGroup(int poll_id, int group_id);
+    void closeExpiredPolls();
+
     // Utility
     string escapeString(const string& str);
     void printError();

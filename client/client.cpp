@@ -11,6 +11,9 @@
 #include <string>
 #include <map>
 #include <queue>
+#include <vector>
+#include <limits>
+#include <algorithm>
 #include "../common/protocol.h"
 #include "../common/json_helper.h"
 
@@ -26,6 +29,74 @@ atomic<bool> running(true);
 mutex response_mutex;
 condition_variable response_cv;
 queue<pair<PacketHeader, string>> response_queue;  // Queue để lưu responses
+
+string trim_copy(const string& input) {
+    size_t start = input.find_first_not_of(" \t\r\n");
+    if (start == string::npos) return "";
+    size_t end = input.find_last_not_of(" \t\r\n");
+    return input.substr(start, end - start + 1);
+}
+
+vector<string> split_pipe_values(const string& raw, char delimiter = '|') {
+    vector<string> values;
+    string current;
+    for (char c : raw) {
+        if (c == delimiter || c == '\n' || c == '\r') {
+            string trimmed = trim_copy(current);
+            if (!trimmed.empty()) {
+                values.push_back(trimmed);
+            }
+            current.clear();
+        } else {
+            current += c;
+        }
+    }
+    string trimmed = trim_copy(current);
+    if (!trimmed.empty()) {
+        values.push_back(trimmed);
+    }
+    return values;
+}
+
+string join_pipe_values(const vector<string>& values) {
+    string joined;
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i > 0) joined += "|";
+        joined += trim_copy(values[i]);
+    }
+    return joined;
+}
+
+vector<map<string, string>> extract_option_objects(const string& json_resp) {
+    vector<map<string, string>> options;
+    size_t options_pos = json_resp.find("\"options\":");
+    if (options_pos == string::npos) return options;
+    size_t start = json_resp.find('[', options_pos);
+    size_t end = json_resp.find(']', start);
+    if (start == string::npos || end == string::npos || end <= start) return options;
+    string block = json_resp.substr(start + 1, end - start - 1);
+    size_t pos = 0;
+    while ((pos = block.find('{', pos)) != string::npos) {
+        size_t close = block.find('}', pos);
+        if (close == string::npos) break;
+        string obj = block.substr(pos, close - pos + 1);
+        options.push_back(JsonHelper::parse(obj));
+        pos = close + 1;
+    }
+    return options;
+}
+
+string normalize_option_ids_input(const string& raw) {
+    string normalized;
+    for (char c : raw) {
+        if (c == ';' || c == ' ') {
+            normalized += ',';
+        } else {
+            normalized += c;
+        }
+    }
+    return trim_copy(normalized);
+}
 
 // Send packet (Header + JSON Body)
 void send_packet(int command, const map<string, string>& body) {
@@ -61,7 +132,10 @@ bool is_response_command(int cmd) {
            cmd == S_RESP_GROUP_LIST ||
            cmd == S_RESP_FRIEND_LIST ||
            cmd == S_RESP_PENDING_REQUESTS ||
-           cmd == S_RESP_UNFRIEND;
+           cmd == S_RESP_UNFRIEND ||
+           cmd == S_RESP_POLL_CREATE ||
+           cmd == S_RESP_POLL_VOTE ||
+           cmd == S_RESP_POLL_RESULT;
 }
 
 // Thread nhận tin nhắn từ server (CHỈ THREAD NÀY ĐỌC SOCKET)
@@ -159,6 +233,25 @@ void receive_thread() {
             case S_NOTIFY_FRIEND_ACCEPT:
                 if (body.count("username")) {
                     cout << "\n🤝 " << body["username"] << " đã chấp nhận lời mời kết bạn!" << endl;
+                    cout << "> " << flush;
+                }
+                break;
+
+            case S_NOTIFY_POLL_CREATED:
+                if (body.count("group_id") && body.count("question")) {
+                    cout << "\n🗳️ Nhóm " << body["group_id"] << " có vote mới";
+                    if (body.count("creator")) {
+                        cout << " (tạo bởi " << body["creator"] << ")";
+                    }
+                    cout << endl;
+                    cout << "   Câu hỏi: " << body["question"] << endl;
+                    vector<string> options = split_pipe_values(body.count("options") ? body.at("options") : "");
+                    for (size_t i = 0; i < options.size(); ++i) {
+                        cout << "   - (" << (i + 1) << ") " << options[i] << endl;
+                    }
+                    if (body.count("expires_at")) {
+                        cout << "   Đóng lúc: " << body["expires_at"] << endl;
+                    }
                     cout << "> " << flush;
                 }
                 break;
@@ -374,6 +467,156 @@ void do_send_group() {
     send_packet(C_REQ_MSG_GROUP, body);
     
     cout << "✅ Đã gửi tin nhắn nhóm" << endl;
+}
+
+void do_create_poll() {
+    string group_id;
+    cout << "Group ID: ";
+    cin >> group_id;
+    cin.ignore(numeric_limits<streamsize>::max(), '\n');
+    
+    string question;
+    cout << "Câu hỏi vote: ";
+    getline(cin, question);
+    
+    cout << "Nhập các lựa chọn (để trống để kết thúc):" << endl;
+    vector<string> options;
+    for (int idx = 1;; ++idx) {
+        cout << "  Lựa chọn " << idx << ": ";
+        string opt;
+        getline(cin, opt);
+        opt = trim_copy(opt);
+        if (opt.empty()) break;
+        options.push_back(opt);
+    }
+    
+    if (options.size() < 2) {
+        cout << "❌ Cần ít nhất 2 lựa chọn" << endl;
+        return;
+    }
+    
+    cout << "Thời gian mở vote (phút, mặc định 1440): ";
+    string duration_str;
+    getline(cin, duration_str);
+    int duration_minutes = 1440;
+    if (!duration_str.empty()) {
+        duration_minutes = max(1, atoi(duration_str.c_str()));
+    }
+    
+    map<string, string> body;
+    body["token"] = current_token;
+    body["group_id"] = group_id;
+    body["question"] = question;
+    body["options"] = join_pipe_values(options);
+    body["duration_minutes"] = to_string(duration_minutes);
+    
+    send_packet(C_REQ_POLL_CREATE, body);
+    auto [header, json_resp] = wait_for_response();
+    map<string, string> resp = JsonHelper::parse(json_resp);
+    
+    if (header.status == STATUS_CREATED) {
+        cout << "✅ Đã tạo vote thành công! Poll ID: " << resp["poll_id"] << endl;
+        if (resp.count("closes_at")) {
+            cout << "   Đóng lúc: " << resp["closes_at"] << endl;
+        }
+        vector<string> created_options = split_pipe_values(resp.count("options") ? resp["options"] : "");
+        if (!created_options.empty()) {
+            cout << "   Lựa chọn:" << endl;
+            for (size_t i = 0; i < created_options.size(); ++i) {
+                cout << "     - (" << (i + 1) << ") " << created_options[i] << endl;
+            }
+        }
+    } else {
+        cout << "❌ Không thể tạo vote: " << (resp.count("error") ? resp["error"] : "Unknown error") << endl;
+    }
+}
+
+void do_vote_poll() {
+    string poll_id;
+    cout << "Poll ID: ";
+    cin >> poll_id;
+    cin.ignore(numeric_limits<streamsize>::max(), '\n');
+    
+    cout << "Nhập ID lựa chọn (cách nhau bởi dấu phẩy hoặc khoảng trắng): ";
+    string selection;
+    getline(cin, selection);
+    selection = trim_copy(selection);
+    if (selection.empty()) {
+        cout << "❌ Bạn chưa nhập lựa chọn" << endl;
+        return;
+    }
+    
+    map<string, string> body;
+    body["token"] = current_token;
+    body["poll_id"] = poll_id;
+    body["option_ids"] = normalize_option_ids_input(selection);
+    
+    send_packet(C_REQ_POLL_VOTE, body);
+    auto [header, json_resp] = wait_for_response();
+    map<string, string> resp = JsonHelper::parse(json_resp);
+    
+    if (header.status == STATUS_OK) {
+        cout << "✅ " << resp["message"] << endl;
+    } else {
+        cout << "❌ Không thể bỏ phiếu: " << (resp.count("error") ? resp["error"] : "Unknown error") << endl;
+    }
+}
+
+void do_view_poll_result() {
+    string poll_id;
+    cout << "Poll ID cần xem: ";
+    cin >> poll_id;
+    cin.ignore(numeric_limits<streamsize>::max(), '\n');
+    
+    map<string, string> body;
+    body["token"] = current_token;
+    body["poll_id"] = poll_id;
+    
+    send_packet(C_REQ_POLL_RESULT, body);
+    auto [header, json_resp] = wait_for_response();
+    map<string, string> resp = JsonHelper::parse(json_resp);
+    
+    if (header.status != STATUS_OK) {
+        cout << "❌ Không thể lấy kết quả: " << (resp.count("error") ? resp["error"] : "Unknown error") << endl;
+        return;
+    }
+    
+    cout << "\n📊 Kết quả poll #" << poll_id;
+    if (resp.count("group_id")) {
+        cout << " (Group " << resp["group_id"] << ")";
+    }
+    cout << endl;
+    cout << "Câu hỏi: " << (resp.count("question") ? resp["question"] : "") << endl;
+    bool is_closed = resp.count("is_closed") && resp["is_closed"] == "1";
+    cout << "Trạng thái: " << (is_closed ? "ĐÃ ĐÓNG" : "ĐANG MỞ") << endl;
+    if (resp.count("closes_at")) {
+        cout << "Đóng lúc: " << resp["closes_at"] << endl;
+    }
+    cout << "Cho phép chọn nhiều đáp án: Có" << endl;
+    
+    vector<map<string, string>> options = extract_option_objects(json_resp);
+    if (options.empty()) {
+        cout << "(Không có lựa chọn nào để hiển thị)" << endl;
+        return;
+    }
+    
+    cout << "─────────────────────────────" << endl;
+    for (const auto& option : options) {
+        string option_id = option.count("option_id") ? option.at("option_id") : "";
+        string option_text = option.count("option_text") ? option.at("option_text") : "";
+        string vote_count = option.count("vote_count") ? option.at("vote_count") : "0";
+        cout << "  [" << option_id << "] " << option_text << " - " << vote_count << " phiếu" << endl;
+        if (option.count("voters") && !option.at("voters").empty()) {
+            vector<string> voters = split_pipe_values(option.at("voters"));
+            cout << "     Người đã chọn: ";
+            for (size_t i = 0; i < voters.size(); ++i) {
+                if (i > 0) cout << ", ";
+                cout << voters[i];
+            }
+            cout << endl;
+        }
+    }
+    cout << "─────────────────────────────" << endl;
 }
 
 // ===== FRIEND FUNCTIONS =====
@@ -619,6 +862,10 @@ void show_menu() {
         cout << "  --- CHAT ---" << endl;
         cout << "  8. Gửi tin nhắn riêng" << endl;
         cout << "  9. Gửi tin nhắn nhóm" << endl;
+        cout << "  --- VOTE NHÓM ---" << endl;
+        cout << " 10. Tạo vote mới" << endl;
+        cout << " 11. Bỏ phiếu" << endl;
+        cout << " 12. Xem kết quả vote" << endl;
         cout << "  0. Thoát" << endl;
     } else {
         cout << "  CHAT CLIENT " << endl;
@@ -705,6 +952,15 @@ int main(int argc, char* argv[]) {
                     break;
                 case 9:
                     do_send_group();
+                    break;
+                case 10:
+                    do_create_poll();
+                    break;
+                case 11:
+                    do_vote_poll();
+                    break;
+                case 12:
+                    do_view_poll_result();
                     break;
                 case 0:
                     running = false;

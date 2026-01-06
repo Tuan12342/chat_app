@@ -108,6 +108,48 @@ CREATE TABLE IF NOT EXISTS group_messages (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- =============================================
+-- TABLE: group polls
+-- Cho phép tạo vote trong nhóm
+-- =============================================
+CREATE TABLE IF NOT EXISTS group_polls (
+    poll_id INT AUTO_INCREMENT PRIMARY KEY,
+    group_id INT NOT NULL,
+    creator_id INT NOT NULL,
+    question TEXT NOT NULL,
+    allow_multi BOOLEAN DEFAULT TRUE,
+    closes_at TIMESTAMP NOT NULL,
+    is_closed BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (group_id) REFERENCES `groups`(group_id) ON DELETE CASCADE,
+    FOREIGN KEY (creator_id) REFERENCES users(user_id) ON DELETE CASCADE,
+    INDEX idx_group_poll (group_id),
+    INDEX idx_poll_closed (is_closed),
+    INDEX idx_poll_close_time (closes_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS group_poll_options (
+    option_id INT AUTO_INCREMENT PRIMARY KEY,
+    poll_id INT NOT NULL,
+    option_text VARCHAR(255) NOT NULL,
+    FOREIGN KEY (poll_id) REFERENCES group_polls(poll_id) ON DELETE CASCADE,
+    INDEX idx_poll_option (poll_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS group_poll_votes (
+    vote_id INT AUTO_INCREMENT PRIMARY KEY,
+    poll_id INT NOT NULL,
+    option_id INT NOT NULL,
+    user_id INT NOT NULL,
+    voted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (poll_id) REFERENCES group_polls(poll_id) ON DELETE CASCADE,
+    FOREIGN KEY (option_id) REFERENCES group_poll_options(option_id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+    UNIQUE KEY unique_vote (poll_id, option_id, user_id),
+    INDEX idx_vote_poll (poll_id),
+    INDEX idx_vote_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- =============================================
 -- TABLE: sessions
 -- Lưu session/token của users đang login
 -- =============================================

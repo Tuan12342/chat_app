@@ -7,6 +7,7 @@
 #include <sstream>
 #include <iomanip>
 #include <random>
+#include <set>
 
 DBManager::DBManager(const string& host, const string& user, 
                      const string& password, const string& database, int port)
@@ -700,6 +701,233 @@ vector<int> DBManager::getUnreadMessageSenders(int user_id) {
     }
     mysql_free_result(result);
     return senders;
+}
+
+// ===== POLL OPERATIONS =====
+
+int DBManager::createGroupPoll(int group_id, int creator_id, const string& question,
+                               const vector<string>& options, int duration_seconds) {
+    if (options.empty()) {
+        return -1;
+    }
+
+    if (duration_seconds < 60) {
+        duration_seconds = 60;
+    }
+
+    string escaped_question = escapeString(question);
+    string query = "INSERT INTO group_polls (group_id, creator_id, question, closes_at) VALUES (" +
+                   to_string(group_id) + ", " + to_string(creator_id) + ", '" + escaped_question +
+                   "', DATE_ADD(NOW(), INTERVAL " + to_string(duration_seconds) + " SECOND))";
+    
+    if (mysql_query(conn, query.c_str())) {
+        printError();
+        return -1;
+    }
+
+    int poll_id = mysql_insert_id(conn);
+
+    for (const string& option : options) {
+        string trimmed = option;
+        if (trimmed.empty()) {
+            continue;
+        }
+        string option_query = "INSERT INTO group_poll_options (poll_id, option_text) VALUES (" +
+                              to_string(poll_id) + ", '" + escapeString(trimmed) + "')";
+        if (mysql_query(conn, option_query.c_str())) {
+            printError();
+            string cleanup_votes = "DELETE FROM group_poll_options WHERE poll_id=" + to_string(poll_id);
+            mysql_query(conn, cleanup_votes.c_str());
+            string cleanup_poll = "DELETE FROM group_polls WHERE poll_id=" + to_string(poll_id);
+            mysql_query(conn, cleanup_poll.c_str());
+            return -1;
+        }
+    }
+
+    return poll_id;
+}
+
+bool DBManager::addPollVotes(int poll_id, int user_id, const vector<int>& option_ids, string& error_message) {
+    if (option_ids.empty()) {
+        error_message = "Bạn cần chọn ít nhất một đáp án.";
+        return false;
+    }
+
+    string poll_query = "SELECT group_id, is_closed, (closes_at <= NOW()) AS expired FROM group_polls WHERE poll_id=" +
+                        to_string(poll_id);
+    if (mysql_query(conn, poll_query.c_str())) {
+        printError();
+        error_message = "Không thể kiểm tra poll.";
+        return false;
+    }
+
+    MYSQL_RES* poll_res = mysql_store_result(conn);
+    if (!poll_res || mysql_num_rows(poll_res) == 0) {
+        if (poll_res) mysql_free_result(poll_res);
+        error_message = "Poll không tồn tại.";
+        return false;
+    }
+
+    MYSQL_ROW poll_row = mysql_fetch_row(poll_res);
+    bool is_closed = poll_row[1] && string(poll_row[1]) == "1";
+    bool is_expired = poll_row[2] && string(poll_row[2]) == "1";
+    mysql_free_result(poll_res);
+
+    if (is_expired) {
+        string close_query = "UPDATE group_polls SET is_closed=1 WHERE poll_id=" + to_string(poll_id);
+        mysql_query(conn, close_query.c_str());
+        error_message = "Poll đã đóng.";
+        return false;
+    }
+
+    if (is_closed) {
+        error_message = "Poll đã đóng.";
+        return false;
+    }
+
+    set<int> unique_ids(option_ids.begin(), option_ids.end());
+    vector<int> final_ids(unique_ids.begin(), unique_ids.end());
+
+    string in_clause = "(";
+    for (size_t i = 0; i < final_ids.size(); ++i) {
+        if (i > 0) in_clause += ",";
+        in_clause += to_string(final_ids[i]);
+    }
+    in_clause += ")";
+
+    string option_query = "SELECT COUNT(*) FROM group_poll_options WHERE poll_id=" + to_string(poll_id) +
+                          " AND option_id IN " + in_clause;
+    if (mysql_query(conn, option_query.c_str())) {
+        printError();
+        error_message = "Không thể kiểm tra đáp án.";
+        return false;
+    }
+
+    MYSQL_RES* opt_res = mysql_store_result(conn);
+    MYSQL_ROW opt_row = mysql_fetch_row(opt_res);
+    int count = opt_row && opt_row[0] ? atoi(opt_row[0]) : 0;
+    mysql_free_result(opt_res);
+
+    if (count != static_cast<int>(final_ids.size())) {
+        error_message = "Tồn tại đáp án không hợp lệ.";
+        return false;
+    }
+
+    string delete_query = "DELETE FROM group_poll_votes WHERE poll_id=" + to_string(poll_id) +
+                          " AND user_id=" + to_string(user_id);
+    if (mysql_query(conn, delete_query.c_str())) {
+        printError();
+        error_message = "Không thể cập nhật lựa chọn.";
+        return false;
+    }
+
+    for (int option_id : final_ids) {
+        string insert_query = "INSERT INTO group_poll_votes (poll_id, option_id, user_id) VALUES (" +
+                              to_string(poll_id) + ", " + to_string(option_id) + ", " +
+                              to_string(user_id) + ")";
+        if (mysql_query(conn, insert_query.c_str())) {
+            printError();
+            error_message = "Không thể lưu lựa chọn.";
+            return false;
+        }
+    }
+
+    return true;
+}
+
+map<string, string> DBManager::getPollMeta(int poll_id) {
+    map<string, string> meta;
+    string query = "SELECT poll_id, group_id, creator_id, question, closes_at, is_closed FROM group_polls WHERE poll_id=" +
+                   to_string(poll_id);
+    if (mysql_query(conn, query.c_str())) {
+        printError();
+        return meta;
+    }
+
+    MYSQL_RES* result = mysql_store_result(conn);
+    if (!result || mysql_num_rows(result) == 0) {
+        if (result) mysql_free_result(result);
+        return meta;
+    }
+
+    MYSQL_ROW row = mysql_fetch_row(result);
+    meta["poll_id"] = row[0];
+    meta["group_id"] = row[1];
+    meta["creator_id"] = row[2];
+    meta["question"] = row[3] ? row[3] : "";
+    meta["closes_at"] = row[4] ? row[4] : "";
+    meta["is_closed"] = row[5] ? row[5] : "0";
+    mysql_free_result(result);
+    return meta;
+}
+
+vector<map<string, string>> DBManager::getPollResults(int poll_id, bool include_voters) {
+    vector<map<string, string>> results;
+    string query = "SELECT o.option_id, o.option_text, COUNT(v.vote_id) AS vote_count "
+                   "FROM group_poll_options o "
+                   "LEFT JOIN group_poll_votes v ON o.option_id=v.option_id "
+                   "WHERE o.poll_id=" + to_string(poll_id) + " GROUP BY o.option_id ORDER BY o.option_id";
+
+    if (mysql_query(conn, query.c_str())) {
+        printError();
+        return results;
+    }
+
+    MYSQL_RES* result = mysql_store_result(conn);
+    MYSQL_ROW row;
+    while (result && (row = mysql_fetch_row(result))) {
+        map<string, string> option;
+        option["option_id"] = row[0];
+        option["option_text"] = row[1] ? row[1] : "";
+        option["vote_count"] = row[2] ? row[2] : "0";
+
+        if (include_voters) {
+            string voters_query = "SELECT u.username FROM group_poll_votes v "
+                                  "JOIN users u ON v.user_id=u.user_id "
+                                  "WHERE v.poll_id=" + to_string(poll_id) + " AND v.option_id=" + row[0] +
+                                  " ORDER BY u.username";
+            if (mysql_query(conn, voters_query.c_str()) == 0) {
+                MYSQL_RES* voters_res = mysql_store_result(conn);
+                MYSQL_ROW voter_row;
+                string voters_list;
+                bool first = true;
+                while (voters_res && (voter_row = mysql_fetch_row(voters_res))) {
+                    if (!first) voters_list += "|";
+                    voters_list += voter_row[0];
+                    first = false;
+                }
+                if (voters_res) mysql_free_result(voters_res);
+                option["voters"] = voters_list;
+            } else {
+                printError();
+                option["voters"] = "";
+            }
+        }
+
+        results.push_back(option);
+    }
+    if (result) mysql_free_result(result);
+    return results;
+}
+
+bool DBManager::pollBelongsToGroup(int poll_id, int group_id) {
+    string query = "SELECT 1 FROM group_polls WHERE poll_id=" + to_string(poll_id) +
+                   " AND group_id=" + to_string(group_id);
+    if (mysql_query(conn, query.c_str())) {
+        printError();
+        return false;
+    }
+    MYSQL_RES* result = mysql_store_result(conn);
+    bool exists = result && mysql_num_rows(result) > 0;
+    if (result) mysql_free_result(result);
+    return exists;
+}
+
+void DBManager::closeExpiredPolls() {
+    string query = "UPDATE group_polls SET is_closed=1 WHERE is_closed=0 AND closes_at <= NOW()";
+    if (mysql_query(conn, query.c_str())) {
+        printError();
+    }
 }
 
 // ===== ALL GROUPS AND USERS =====

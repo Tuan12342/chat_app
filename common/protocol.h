@@ -64,6 +64,15 @@
 
 #define C_REQ_ALL_GROUPS    513   // Client yêu cầu danh sách TẤT CẢ nhóm
 #define S_RESP_ALL_GROUPS   514   // Server trả về danh sách tất cả nhóm
+
+// ===== NHÓM VOTE NHÓM (5xx mở rộng) =====
+#define C_REQ_POLL_CREATE   515   // Client tạo vote trong nhóm
+#define S_RESP_POLL_CREATE  516   // Server phản hồi tạo vote
+#define C_REQ_POLL_VOTE     517   // Client gửi lựa chọn vote
+#define S_RESP_POLL_VOTE    518   // Server xác nhận lựa chọn
+#define C_REQ_POLL_RESULT   519   // Client yêu cầu kết quả vote
+#define S_RESP_POLL_RESULT  520   // Server trả kết quả vote
+#define S_NOTIFY_POLL_CREATED 521  // Server broadcast vote mới
 // ===== NHÓM LỊCH SỬ CHAT (7xx) =====
 #define C_REQ_CHAT_HISTORY_PRIVATE  701   // Client yêu cầu lịch sử chat 1-1
 #define S_RESP_CHAT_HISTORY_PRIVATE 702   // Server trả về lịch sử chat 1-1

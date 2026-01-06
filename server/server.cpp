@@ -7,6 +7,8 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cctype>
 #include "../common/protocol.h"
 #include "../common/json_helper.h"
 #include "../database/db_manager.h"
@@ -36,6 +38,62 @@ void send_packet(int client_socket, int command, int status, const string& json_
     if (header.body_length > 0) {
         send(client_socket, json_body.c_str(), json_body.length(), 0);
     }
+}
+
+string trim_copy(const string& input) {
+    size_t start = input.find_first_not_of(" \t\r\n");
+    if (start == string::npos) return "";
+    size_t end = input.find_last_not_of(" \t\r\n");
+    return input.substr(start, end - start + 1);
+}
+
+vector<string> split_string(const string& input, char delimiter) {
+    vector<string> tokens;
+    string current;
+    for (char c : input) {
+        if (c == delimiter || c == '\n' || c == '\r') {
+            string trimmed = trim_copy(current);
+            if (!trimmed.empty()) {
+                tokens.push_back(trimmed);
+            }
+            current.clear();
+        } else {
+            current += c;
+        }
+    }
+    string trimmed = trim_copy(current);
+    if (!trimmed.empty()) {
+        tokens.push_back(trimmed);
+    }
+    return tokens;
+}
+
+vector<int> parse_option_ids(const string& input) {
+    vector<int> ids;
+    string number;
+    for (char c : input) {
+        if (isdigit(static_cast<unsigned char>(c))) {
+            number += c;
+        } else if (c == ',' || c == '|' || c == ';' || c == ' ' || c == '\t') {
+            if (!number.empty()) {
+                ids.push_back(atoi(number.c_str()));
+                number.clear();
+            }
+        }
+    }
+    if (!number.empty()) {
+        ids.push_back(atoi(number.c_str()));
+    }
+    return ids;
+}
+
+string join_options(const vector<string>& options) {
+    string joined;
+    for (size_t i = 0; i < options.size(); ++i) {
+        if (i > 0) joined += "|";
+        joined += options[i];
+    }
+    return joined;
 }
 
 // ===== REQUEST HANDLERS =====
@@ -814,6 +872,238 @@ void handle_msg_group(int client_socket, const map<string, string>& body) {
     cout << "✓ Group message: " << from_username << " -> " << group_name << endl;
 }
 
+// ===== POLL HANDLERS =====
+
+void handle_poll_create(int client_socket, const map<string, string>& body) {
+    string token = body.count("token") ? body.at("token") : "";
+    string group_id_str = body.count("group_id") ? body.at("group_id") : "";
+    string question = body.count("question") ? body.at("question") : "";
+    string options_raw = body.count("options") ? body.at("options") : "";
+    string duration_str = body.count("duration_minutes") ? body.at("duration_minutes") : "";
+
+    if (token.empty() || group_id_str.empty() || question.empty() || options_raw.empty()) {
+        map<string, string> resp;
+        resp["error"] = "Thiếu dữ liệu bắt buộc";
+        send_packet(client_socket, S_RESP_POLL_CREATE, STATUS_BAD_REQUEST, JsonHelper::build(resp));
+        return;
+    }
+
+    string normalized_options_str = options_raw;
+    for (char& c : normalized_options_str) {
+        if (c == ';' || c == ',') c = '|';
+    }
+    vector<string> options = split_string(normalized_options_str, '|');
+    if (options.size() < 2) {
+        map<string, string> resp;
+        resp["error"] = "Cần ít nhất 2 lựa chọn";
+        send_packet(client_socket, S_RESP_POLL_CREATE, STATUS_BAD_REQUEST, JsonHelper::build(resp));
+        return;
+    }
+    normalized_options_str = join_options(options);
+
+    int duration_minutes = duration_str.empty() ? 1440 : atoi(duration_str.c_str());
+    if (duration_minutes <= 0) duration_minutes = 1440;
+    if (duration_minutes > 10080) duration_minutes = 10080;  // Giới hạn 7 ngày
+    int duration_seconds = duration_minutes * 60;
+    
+    int user_id;
+    pthread_mutex_lock(&db_mutex);
+    if (!db->verifyToken(token, user_id)) {
+        pthread_mutex_unlock(&db_mutex);
+        map<string, string> resp;
+        resp["error"] = "Token không hợp lệ";
+        send_packet(client_socket, S_RESP_POLL_CREATE, STATUS_UNAUTHORIZED, JsonHelper::build(resp));
+        return;
+    }
+    
+    int group_id = atoi(group_id_str.c_str());
+    if (group_id <= 0 || !db->isGroupMember(group_id, user_id)) {
+        pthread_mutex_unlock(&db_mutex);
+        map<string, string> resp;
+        resp["error"] = "Bạn không thuộc nhóm";
+        send_packet(client_socket, S_RESP_POLL_CREATE, STATUS_FORBIDDEN, JsonHelper::build(resp));
+        return;
+    }
+    
+    db->closeExpiredPolls();
+    string creator_name = db->getUsername(user_id);
+    int poll_id = db->createGroupPoll(group_id, user_id, question, options, duration_seconds);
+    if (poll_id == -1) {
+        pthread_mutex_unlock(&db_mutex);
+        map<string, string> resp;
+        resp["error"] = "Không thể tạo vote";
+        send_packet(client_socket, S_RESP_POLL_CREATE, STATUS_SERVER_ERROR, JsonHelper::build(resp));
+        return;
+    }
+    
+    map<string, string> meta = db->getPollMeta(poll_id);
+    vector<int> member_ids = db->getGroupMembers(group_id);
+    pthread_mutex_unlock(&db_mutex);
+    
+    string response_json = "{\"poll_id\":\"" + to_string(poll_id) + "\",";
+    response_json += "\"group_id\":\"" + group_id_str + "\",";
+    response_json += "\"question\":\"" + JsonHelper::escapeJson(question) + "\",";
+    response_json += "\"options\":\"" + JsonHelper::escapeJson(normalized_options_str) + "\",";
+    response_json += "\"closes_at\":\"" + (meta.count("closes_at") ? meta["closes_at"] : "") + "\"}";
+    send_packet(client_socket, S_RESP_POLL_CREATE, STATUS_CREATED, response_json);
+    
+    string notify_json = "{\"poll_id\":\"" + to_string(poll_id) + "\",";
+    notify_json += "\"group_id\":\"" + group_id_str + "\",";
+    notify_json += "\"question\":\"" + JsonHelper::escapeJson(question) + "\",";
+    notify_json += "\"options\":\"" + JsonHelper::escapeJson(normalized_options_str) + "\",";
+    notify_json += "\"expires_at\":\"" + (meta.count("closes_at") ? meta["closes_at"] : "") + "\",";
+    notify_json += "\"creator\":\"" + creator_name + "\"}";
+    
+    for (int member_id : member_ids) {
+        pthread_mutex_lock(&db_mutex);
+        string member_name = db->getUsername(member_id);
+        pthread_mutex_unlock(&db_mutex);
+        
+        pthread_mutex_lock(&clients_mutex);
+        if (username_to_socket.count(member_name)) {
+            int member_socket = username_to_socket[member_name];
+            pthread_mutex_unlock(&clients_mutex);
+            send_packet(member_socket, S_NOTIFY_POLL_CREATED, STATUS_OK, notify_json);
+        } else {
+            pthread_mutex_unlock(&clients_mutex);
+        }
+    }
+    
+    cout << "✓ Poll created in group " << group_id_str << " (poll_id=" << poll_id << ")" << endl;
+}
+
+void handle_poll_vote(int client_socket, const map<string, string>& body) {
+    string token = body.count("token") ? body.at("token") : "";
+    string poll_id_str = body.count("poll_id") ? body.at("poll_id") : "";
+    string option_ids_raw = body.count("option_ids") ? body.at("option_ids") : "";
+    
+    if (token.empty() || poll_id_str.empty() || option_ids_raw.empty()) {
+        map<string, string> resp;
+        resp["error"] = "Thiếu dữ liệu";
+        send_packet(client_socket, S_RESP_POLL_VOTE, STATUS_BAD_REQUEST, JsonHelper::build(resp));
+        return;
+    }
+    
+    vector<int> option_ids = parse_option_ids(option_ids_raw);
+    if (option_ids.empty()) {
+        map<string, string> resp;
+        resp["error"] = "Không có lựa chọn hợp lệ";
+        send_packet(client_socket, S_RESP_POLL_VOTE, STATUS_BAD_REQUEST, JsonHelper::build(resp));
+        return;
+    }
+    
+    int user_id;
+    pthread_mutex_lock(&db_mutex);
+    if (!db->verifyToken(token, user_id)) {
+        pthread_mutex_unlock(&db_mutex);
+        map<string, string> resp;
+        resp["error"] = "Token không hợp lệ";
+        send_packet(client_socket, S_RESP_POLL_VOTE, STATUS_UNAUTHORIZED, JsonHelper::build(resp));
+        return;
+    }
+    
+    int poll_id = atoi(poll_id_str.c_str());
+    map<string, string> meta = db->getPollMeta(poll_id);
+    if (meta.empty()) {
+        pthread_mutex_unlock(&db_mutex);
+        map<string, string> resp;
+        resp["error"] = "Không tìm thấy poll";
+        send_packet(client_socket, S_RESP_POLL_VOTE, STATUS_NOT_FOUND, JsonHelper::build(resp));
+        return;
+    }
+    
+    int group_id = atoi(meta["group_id"].c_str());
+    if (!db->isGroupMember(group_id, user_id)) {
+        pthread_mutex_unlock(&db_mutex);
+        map<string, string> resp;
+        resp["error"] = "Bạn không thuộc nhóm";
+        send_packet(client_socket, S_RESP_POLL_VOTE, STATUS_FORBIDDEN, JsonHelper::build(resp));
+        return;
+    }
+    
+    db->closeExpiredPolls();
+    string error_message;
+    bool ok = db->addPollVotes(poll_id, user_id, option_ids, error_message);
+    pthread_mutex_unlock(&db_mutex);
+    
+    map<string, string> resp;
+    if (ok) {
+        resp["message"] = "Đã ghi nhận lựa chọn";
+        resp["poll_id"] = poll_id_str;
+        send_packet(client_socket, S_RESP_POLL_VOTE, STATUS_OK, JsonHelper::build(resp));
+    } else {
+        resp["error"] = error_message;
+        send_packet(client_socket, S_RESP_POLL_VOTE, STATUS_BAD_REQUEST, JsonHelper::build(resp));
+    }
+}
+
+void handle_poll_result(int client_socket, const map<string, string>& body) {
+    string token = body.count("token") ? body.at("token") : "";
+    string poll_id_str = body.count("poll_id") ? body.at("poll_id") : "";
+    
+    if (token.empty() || poll_id_str.empty()) {
+        map<string, string> resp;
+        resp["error"] = "Thiếu dữ liệu";
+        send_packet(client_socket, S_RESP_POLL_RESULT, STATUS_BAD_REQUEST, JsonHelper::build(resp));
+        return;
+    }
+    
+    int user_id;
+    pthread_mutex_lock(&db_mutex);
+    if (!db->verifyToken(token, user_id)) {
+        pthread_mutex_unlock(&db_mutex);
+        map<string, string> resp;
+        resp["error"] = "Token không hợp lệ";
+        send_packet(client_socket, S_RESP_POLL_RESULT, STATUS_UNAUTHORIZED, JsonHelper::build(resp));
+        return;
+    }
+    
+    int poll_id = atoi(poll_id_str.c_str());
+    map<string, string> meta = db->getPollMeta(poll_id);
+    if (meta.empty()) {
+        pthread_mutex_unlock(&db_mutex);
+        map<string, string> resp;
+        resp["error"] = "Không tìm thấy poll";
+        send_packet(client_socket, S_RESP_POLL_RESULT, STATUS_NOT_FOUND, JsonHelper::build(resp));
+        return;
+    }
+    
+    int group_id = atoi(meta["group_id"].c_str());
+    if (!db->isGroupMember(group_id, user_id)) {
+        pthread_mutex_unlock(&db_mutex);
+        map<string, string> resp;
+        resp["error"] = "Bạn không thuộc nhóm";
+        send_packet(client_socket, S_RESP_POLL_RESULT, STATUS_FORBIDDEN, JsonHelper::build(resp));
+        return;
+    }
+    
+    db->closeExpiredPolls();
+    meta = db->getPollMeta(poll_id);
+    vector<map<string, string>> options = db->getPollResults(poll_id, true);
+    pthread_mutex_unlock(&db_mutex);
+    
+    string options_json = "[";
+    for (size_t i = 0; i < options.size(); ++i) {
+        if (i > 0) options_json += ",";
+        options_json += "{\"option_id\":\"" + options[i]["option_id"] + "\",";
+        options_json += "\"option_text\":\"" + JsonHelper::escapeJson(options[i]["option_text"]) + "\",";
+        options_json += "\"vote_count\":\"" + options[i]["vote_count"] + "\",";
+        string voters = options[i].count("voters") ? options[i].at("voters") : "";
+        options_json += "\"voters\":\"" + JsonHelper::escapeJson(voters) + "\"}";
+    }
+    options_json += "]";
+    
+    string response_json = "{\"poll_id\":\"" + poll_id_str + "\",";
+    response_json += "\"group_id\":\"" + meta["group_id"] + "\",";
+    response_json += "\"question\":\"" + JsonHelper::escapeJson(meta["question"]) + "\",";
+    response_json += "\"is_closed\":\"" + meta["is_closed"] + "\",";
+    response_json += "\"closes_at\":\"" + meta["closes_at"] + "\",";
+    response_json += "\"allow_multi\":\"1\",";
+    response_json += "\"options\":" + options_json + "}";
+    
+    send_packet(client_socket, S_RESP_POLL_RESULT, STATUS_OK, response_json);
+}
+
 // ===== CHAT HISTORY HANDLERS =====
 
 void handle_chat_history_private(int client_socket, const map<string, string>& body) {
@@ -1016,6 +1306,15 @@ void* handle_client(void* arg) {
             case C_REQ_GROUP_MEMBERS:
                 handle_group_members(client_socket, body);
                 break;
+            case C_REQ_POLL_CREATE:
+                handle_poll_create(client_socket, body);
+                break;
+            case C_REQ_POLL_VOTE:
+                handle_poll_vote(client_socket, body);
+                break;
+            case C_REQ_POLL_RESULT:
+                handle_poll_result(client_socket, body);
+                break;
             case C_REQ_FRIEND_ADD:
                 handle_friend_add(client_socket, body);
                 break;
@@ -1108,7 +1407,7 @@ int main(int argc, char* argv[]) {
     cout << "==================================" << endl;
     
     // Connect to database
-    db = new DBManager("localhost", "chat_user", "chat_password", "chat_app", 3306);
+    db = new DBManager("192.168.1.51", "chat_user", "chat_password", "chat_app", 3306);
     if (!db->connect()) {
         cerr << "❌ Cannot connect to database" << endl;
         return 1;
@@ -1120,6 +1419,8 @@ int main(int argc, char* argv[]) {
     // Reset all users to offline on server start
     db->resetAllUsersOffline();
     cout << "✓ Reset all users to offline" << endl;
+    db->closeExpiredPolls();
+    cout << "✓ Auto-closed expired polls" << endl;
     
     // Create server socket
     int server_socket = socket(AF_INET, SOCK_STREAM, 0);
